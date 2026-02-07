@@ -1,0 +1,421 @@
+###############################################################################
+# AgentField Anomaly Detection Prototype — Google Colab
+#
+# Dataset: kartik2112/fraud-detection (Sparkov simulated CC transactions)
+#   - ~1.8M transactions, 23 columns, highly interpretable:
+#     amt, merchant, category, job, city_pop, gender, dob, lat/long, is_fraud
+#   - Perfect for LLM reasoning: "retiree spending $1200 at gas station at 3am"
+#
+# Architecture:
+#   SKILL: isolation_forest_score  (deterministic — sklearn IsolationForest)
+#   REASONER 1: llm_row_reasoner   (LLM inspects human-readable row context)
+#   REASONER 2: judge_agent         (combines IF score + LLM reasoning → verdict)
+#
+###############################################################################
+
+
+###############################################################################
+# CELL 1 — Install dependencies
+###############################################################################
+
+!curl -sSf https://agentfield.ai/get | bash
+!pip install -q agentfield pydantic scikit-learn pandas kagglehub
+
+
+###############################################################################
+# CELL 2 — Download dataset via kagglehub
+###############################################################################
+
+import kagglehub
+path = kagglehub.dataset_download("kartik2112/fraud-detection")
+print(f"Dataset downloaded to: {path}")
+
+# Find the CSV files
+import os
+for f in os.listdir(path):
+    print(f"  {f}")
+
+
+###############################################################################
+# CELL 3 — Load & prepare data
+###############################################################################
+
+import pandas as pd
+import numpy as np
+import os
+
+# Load test set (smaller, ~555K rows) — adjust path if needed
+# kagglehub typically downloads to ~/.cache/kagglehub/...
+csv_path = os.path.join(path, "fraudTest.csv")
+if not os.path.exists(csv_path):
+    # Try alternate structure
+    for root, dirs, files in os.walk(path):
+        for f in files:
+            if f.endswith('.csv'):
+                print(f"Found: {os.path.join(root, f)}")
+
+df = pd.read_csv(csv_path)
+print(f"Shape: {df.shape}")
+print(f"Columns: {list(df.columns)}")
+print(f"Fraud rate: {df['is_fraud'].mean():.4%}")
+df.head(3)
+
+# Removes 'fraud_' only if it appears at the start of the string
+df['merchant'] = df['merchant'].str.replace('^fraud_', '', regex=True)
+
+###############################################################################
+# CELL 4 — Feature engineering for Isolation Forest
+###############################################################################
+
+from datetime import datetime
+
+def engineer_features(df):
+    """Create numeric features the Isolation Forest can use."""
+    df = df.copy()
+
+    # Parse timestamps
+    df['trans_dt'] = pd.to_datetime(df['trans_date_trans_time'])
+    df['hour'] = df['trans_dt'].dt.hour
+    df['day_of_week'] = df['trans_dt'].dt.dayofweek
+
+    # Age at time of transaction
+    df['dob_dt'] = pd.to_datetime(df['dob'])
+    df['age'] = (df['trans_dt'] - df['dob_dt']).dt.days / 365.25
+
+    # Distance between cardholder and merchant (rough Euclidean)
+    df['geo_distance'] = np.sqrt(
+        (df['lat'] - df['merch_lat'])**2 +
+        (df['long'] - df['merch_long'])**2
+    )
+
+    # Category encoding (frequency-based)
+    cat_freq = df['category'].value_counts(normalize=True).to_dict()
+    df['category_freq'] = df['category'].map(cat_freq)
+
+    return df
+
+df = engineer_features(df)
+
+# Features for Isolation Forest
+IF_FEATURES = ['amt', 'hour', 'day_of_week', 'age', 'city_pop',
+               'geo_distance', 'category_freq']
+
+print("Engineered features ready.")
+print(df[IF_FEATURES].describe().round(2))
+
+###############################################################################
+# CELL 5 — Train Isolation Forest
+###############################################################################
+
+from sklearn.ensemble import IsolationForest
+
+# Train on full data (unsupervised — no labels used)
+X_if = df[IF_FEATURES].fillna(0)
+
+iso_forest = IsolationForest(
+    n_estimators=200,
+    contamination=0.02,   # expect ~2% anomalies
+    random_state=42,
+    n_jobs=-1,
+)
+iso_forest.fit(X_if)
+
+# Score the whole dataset (for lookup later)
+df['if_score'] = iso_forest.decision_function(X_if)    # lower = more anomalous
+df['if_anomaly'] = iso_forest.predict(X_if)             # -1 = anomaly, 1 = normal
+
+print(f"IF anomalies flagged: {(df['if_anomaly'] == -1).sum():,}")
+print(f"IF anomaly rate: {(df['if_anomaly'] == -1).mean():.2%}")
+print(f"Actual fraud rate: {df['is_fraud'].mean():.2%}")
+
+###############################################################################
+# CELL 6 — Set up AgentField agent + env
+###############################################################################
+
+import os
+
+from agentfield import Agent, AIConfig
+from pydantic import BaseModel
+
+app = Agent(
+    node_id="anomaly-detector",
+    ai_config=AIConfig(model="azure/gpt-4o"),
+)
+
+print("✅ Agent initialized")
+
+
+###############################################################################
+# CELL 7 — Define SKILL: Isolation Forest scorer
+###############################################################################
+
+@app.skill(tags=["ml", "anomaly"])
+def isolation_forest_score(row_index: int) -> dict:
+    """
+    Deterministic skill: looks up pre-computed IF scores for a row.
+    Returns anomaly score, label, and the feature values used.
+    """
+    row = df.iloc[row_index]
+
+    return {
+        "if_score": round(float(row['if_score']), 4),
+        "if_anomaly": "ANOMALY" if row['if_anomaly'] == -1 else "NORMAL",
+        "features_used": {
+            feat: round(float(row[feat]), 4) if isinstance(row[feat], (int, float, np.floating)) else str(row[feat])
+            for feat in IF_FEATURES
+        },
+    }
+###############################################################################
+# CELL 8 — Define REASONER 1: LLM row inspector
+###############################################################################
+
+class LLMRowAnalysis(BaseModel):
+    risk_level: str          # "HIGH", "MEDIUM", "LOW"
+    suspicious_signals: list[str]
+    reasoning: str
+
+
+@app.reasoner()
+async def llm_row_reasoner(row_index: int) -> dict:
+    """
+    Reasoner 1: LLM examines the human-readable context of a transaction
+    and reasons about whether it looks anomalous.
+    """
+    row = df.iloc[row_index]
+
+    # Build a human-readable summary for the LLM
+    trans_time = row.get('trans_date_trans_time', 'unknown')
+    context = f"""
+Transaction Details:
+- Amount: ${row['amt']:.2f}
+- Category: {row['category']}
+- Merchant: {row['merchant']}
+- Time: {trans_time}
+- Hour of day: {row['hour']}
+- Day of week: {row['day_of_week']} (0=Mon, 6=Sun)
+
+Cardholder Profile:
+- Name: {row['first']} {row['last']}
+- Gender: {row['gender']}
+- Age: {row['age']:.0f} years old
+- Job: {row['job']}
+- City: {row['city']}, {row['state']}
+- City population: {row['city_pop']:,}
+
+Geography:
+- Cardholder location: ({row['lat']:.4f}, {row['long']:.4f})
+- Merchant location: ({row['merch_lat']:.4f}, {row['merch_long']:.4f})
+- Distance (approx): {row['geo_distance']:.2f} degrees
+""".strip()
+
+    analysis = await app.ai(
+        system="""You are a fraud analyst reviewing credit card transactions.
+Examine the transaction details and cardholder profile for anomalies.
+Consider:
+- Is the amount unusual for this category or person's likely income bracket (infer from job)?
+- Is the time of day suspicious for this category?
+- Is the geographic distance between cardholder and merchant unusual?
+- Does the merchant category match the cardholder's profile?
+- Any other red flags?
+
+Be concise. Focus on concrete suspicious signals, not generic statements.""",
+        user=context,
+        schema=LLMRowAnalysis,
+    )
+
+    return {
+        "row_index": row_index,
+        "context": context,
+        "analysis": analysis,
+    }
+
+
+###############################################################################
+# CELL 9 — Define REASONER 2: Judge agent
+###############################################################################
+
+class FraudVerdict(BaseModel):
+    verdict: str              # "FRAUD", "SUSPICIOUS", "LEGITIMATE"
+    confidence: float         # 0.0 to 1.0
+    explanation: str
+    key_factors: list[str]
+
+
+@app.reasoner()
+async def judge_agent(row_index: int) -> dict:
+    """
+    Reasoner 2 (Judge): Combines Isolation Forest output + LLM reasoning
+    into a final fraud verdict.
+    """
+    # Get skill output
+    if_result = isolation_forest_score(row_index)
+
+    # Get reasoner 1 output
+    llm_result = await llm_row_reasoner(row_index)
+    llm_analysis = llm_result["analysis"]
+
+    # Build judge prompt
+    judge_input = f"""
+You are a senior fraud investigator making the final call on a flagged transaction.
+You have two sources of evidence:
+
+=== SOURCE 1: Isolation Forest (Statistical Model) ===
+- Anomaly score: {if_result['if_score']} (lower = more anomalous, typical range -0.15 to 0.15)
+- Classification: {if_result['if_anomaly']}
+- Feature values: {if_result['features_used']}
+
+=== SOURCE 2: LLM Analyst Review ===
+- Risk level: {llm_analysis.risk_level}
+- Suspicious signals: {llm_analysis.suspicious_signals}
+- Reasoning: {llm_analysis.reasoning}
+
+=== TRANSACTION CONTEXT ===
+{llm_result['context']}
+
+Make your final determination. Weight both sources:
+- If BOTH flag it → likely FRAUD
+- If only one flags it → SUSPICIOUS, investigate further
+- If neither flags it → likely LEGITIMATE
+But use your judgment — override the heuristic if the evidence warrants it.
+""".strip()
+
+    verdict = await app.ai(
+        system="You are a senior fraud investigator. Be decisive but fair. "
+               "Your verdict must be FRAUD, SUSPICIOUS, or LEGITIMATE.",
+        user=judge_input,
+        schema=FraudVerdict,
+    )
+
+    # Get ground truth for evaluation
+    actual = int(df.iloc[row_index]['is_fraud'])
+
+    return {
+        "row_index": row_index,
+        "if_result": if_result,
+        "llm_analysis": {
+            "risk_level": llm_analysis.risk_level,
+            "suspicious_signals": llm_analysis.suspicious_signals,
+            "reasoning": llm_analysis.reasoning,
+        },
+        "verdict": verdict,
+        "actual_fraud": actual,
+    }
+
+###############################################################################
+# CELL 10 — Run on a sample of rows (mix of fraud & non-fraud)
+###############################################################################
+
+import random
+
+async def run_evaluation(n_fraud=5, n_normal=5):
+    """Run the full pipeline on a small sample for prototyping."""
+
+    # Sample rows: mix of known frauds and normals
+    fraud_indices = df[df['is_fraud'] == 1].index.tolist()
+    normal_indices = df[df['is_fraud'] == 0].index.tolist()
+
+    sample_fraud = random.sample(fraud_indices, min(n_fraud, len(fraud_indices)))
+    sample_normal = random.sample(normal_indices, min(n_normal, len(normal_indices)))
+    sample_indices = sample_fraud + sample_normal
+    random.shuffle(sample_indices)
+
+    results = []
+
+    for i, idx in enumerate(sample_indices):
+        print(f"\n{'='*70}")
+        print(f"🔍 Processing row {idx} ({i+1}/{len(sample_indices)})")
+        print(f"{'='*70}")
+
+        result = await judge_agent(idx)
+
+        v = result['verdict']
+        actual = "🚨 FRAUD" if result['actual_fraud'] else "✅ LEGIT"
+
+        print(f"\n📋 VERDICT: {v.verdict} (confidence: {v.confidence:.0%})")
+        print(f"   Actual:  {actual}")
+        print(f"   IF:      {result['if_result']['if_anomaly']} (score: {result['if_result']['if_score']})")
+        print(f"   LLM:     {result['llm_analysis']['risk_level']}")
+        print(f"   Factors: {v.key_factors}")
+        print(f"   Explain: {v.explanation[:200]}")
+
+        results.append(result)
+
+    return results
+
+
+results = await run_evaluation(n_fraud=5, n_normal=5)
+
+
+###############################################################################
+# CELL 11 — Evaluate results
+###############################################################################
+
+def evaluate_results(results):
+    """Simple confusion-style evaluation."""
+    print("\n" + "="*70)
+    print("📊 EVALUATION SUMMARY")
+    print("="*70)
+
+    tp = fp = tn = fn = 0
+    for r in results:
+        predicted_fraud = r['verdict'].verdict in ["FRAUD", "SUSPICIOUS"]
+        actual_fraud = bool(r['actual_fraud'])
+
+        if predicted_fraud and actual_fraud:
+            tp += 1
+        elif predicted_fraud and not actual_fraud:
+            fp += 1
+        elif not predicted_fraud and actual_fraud:
+            fn += 1
+        else:
+            tn += 1
+
+    total = len(results)
+    print(f"\n  True Positives:  {tp}")
+    print(f"  False Positives: {fp}")
+    print(f"  True Negatives:  {tn}")
+    print(f"  False Negatives: {fn}")
+
+    if tp + fp > 0:
+        precision = tp / (tp + fp)
+        print(f"\n  Precision: {precision:.2%}")
+    if tp + fn > 0:
+        recall = tp / (tp + fn)
+        print(f"  Recall:    {recall:.2%}")
+
+    print(f"\n  --- Detail ---")
+    for r in results:
+        actual = "FRAUD" if r['actual_fraud'] else "LEGIT"
+        pred = r['verdict'].verdict
+        conf = r['verdict'].confidence
+        if_label = r['if_result']['if_anomaly']
+        llm_label = r['llm_analysis']['risk_level']
+        match = "✅" if (pred in ["FRAUD","SUSPICIOUS"]) == bool(r['actual_fraud']) else "❌"
+        print(f"  {match} Row {r['row_index']:>6} | Actual: {actual:<5} | Judge: {pred:<11} ({conf:.0%}) | IF: {if_label:<7} | LLM: {llm_label}")
+
+
+evaluate_results(results)
+
+
+###############################################################################
+# CELL 12 — (Optional) Run on a single specific row
+###############################################################################
+
+# # # Pick a specific row to inspect in detail
+# result = await judge_agent(42)  # change index as needed
+
+# import json
+
+# # Pretty print everything
+# print(json.dumps({
+#     "row_index": result['row_index'],
+#     "actual_fraud": result['actual_fraud'],
+#     "isolation_forest": result['if_result'],
+#     "llm_analysis": result['llm_analysis'],
+#     "verdict": {
+#         "verdict": result['verdict'].verdict,
+#         "confidence": result['verdict'].confidence,
+#         "explanation": result['verdict'].explanation,
+#         "key_factors": result['verdict'].key_factors,
+#     }
+# }, indent=2))
